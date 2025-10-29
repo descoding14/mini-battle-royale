@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Mini Battle Royale Prototype</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+html,body { height:100%; margin:0; background:#111; color:#ddd; font-family:system-ui,Segoe UI,Arial; }
+#gameCanvas { display:block; margin:0 auto; background: linear-gradient(#6fa, #2a5); box-shadow:0 8px 30px rgba(0,0,0,0.8); }
+#ui { position:fixed; left:12px; top:12px; z-index:20; }
+.hud { background:rgba(0,0,0,0.4); padding:8px 12px; border-radius:8px; margin-bottom:8px; }
+.small { font-size:13px; opacity:0.9 }
+#centerMsg { position:fixed; left:50%; top:12%; transform:translateX(-50%); z-index:20; color:#fff; font-weight:700; text-shadow:0 2px 6px rgba(0,0,0,.8) }
+#minimap { background:rgba(0,0,0,0.35); border-radius:6px; padding:6px; }
+#instructions { position:fixed; right:12px; bottom:12px; z-index:20; color:#ddd; background:rgba(0,0,0,0.35); padding:8px 10px; border-radius:8px; font-size:13px }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas" width="1000" height="700"></canvas>
+<div id="ui">
+<div id="hud" class="hud small"></div>
+<div id="minimap" class="hud small"></div>
+</div>
+<div id="centerMsg"></div>
+<div id="instructions">
+Controls:<br>
+WASD — move · Mouse — aim · Click — shoot · 1/2 — switch weapon · R — reload
+</div>
+
+<script>
+/* --------------------------
+Mini Battle Royale Prototype
+Single-file HTML/Canvas game
+-------------------------- */
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+const W = canvas.width, H = canvas.height;
+
+// Game world size
+const MAP_W = 2000, MAP_H = 2000;
+
+// Player config
+const PLAYER_SPEED = 220; // px/s
+const PLAYER_RADIUS = 12;
+const BOT_COUNT = 18;
+const LOOT_COUNT = 25;
+
+// Game state
+let lastTime = performance.now();
+let keys = {};
+let mouse = { x: W/2, y: H/2, down:false };
+let centerMsg = document.getElementById('centerMsg');
+let hud = document.getElementById('hud');
+let minimapEl = document.getElementById('minimap');
+
+class Vec { constructor(x,y){this.x=x;this.y=y;} add(v){return new Vec(this.x+v.x,this.y+v.y);} sub(v){return new Vec(this.x-v.x,this.y-v.y);} mul(s){return new Vec(this.x*s,this.y*s);} len(){return Math.hypot(this.x,this.y);} norm(){let l=this.len()||1;return new Vec(this.x/l,this.y/l);} }
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function rand(min,max){return Math.random()*(max-min)+min;}
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+
+// Weapons
+const WEAPONS = {
+pistol: { name:'Pistol', dmg:18, rof:4, spread:0.12, mag:12, reload:1.1, speed:700 },
+rifle: { name:'Rifle', dmg:9, rof:10, spread:0.06, mag:30, reload:1.8, speed:1000 }
+};
+
+class Entity {
+constructor(x,y){ this.pos=new Vec(x,y); this.vel=new Vec(0,0); this.alive=true; }
+update(dt){}
+draw(){}
+}
+
+// Player and bots
+class Player extends Entity {
+constructor(x,y,isBot=false){
+super(x,y);
+this.isBot = isBot;
+this.health = 100;
+this.maxHealth = 100;
+this.radius = PLAYER_RADIUS;
+this.speed = PLAYER_SPEED * (isBot?0.85:1.0);
+this.angle = 0;
+this.kills = 0;
+this.currentWeapon = 'pistol';
+this.weapons = { pistol: { ...WEAPONS.pistol, ammo:WEAPONS.pistol.mag, spare:48 }, rifle: { ...WEAPONS.rifle, ammo:0, spare:90 } };
+if (!isBot) this.weapons.rifle.ammo = 0;
+this.reloadTimer = 0;
+this.fireCooldown = 0;
+this.target = null; // for bots
+this.name = isBot ? 'BOT' + Math.floor(Math.random()*999) : 'YOU';
+}
+get weapon(){return this.weapons[this.currentWeapon];}
+update(dt){
+if (!this.alive) return;
+// reload timer
+if (this.reloadTimer>0){ this.reloadTimer -= dt; if (this.reloadTimer<=0){ // complete reload
+const w = this.weapon;
+const need = w.mag - w.ammo;
+const take = Math.min(need, w.spare);
+w.ammo += take;
+}}
+
+if (this.fireCooldown>0) this.fireCooldown -= dt;
+
+if (this.isBot) this.botBehavior(dt);
+else this.playerInput(dt);
+
+// apply velocity and map bounds
+this.pos.x = clamp(this.pos.x + this.vel.x*dt, this.radius, MAP_W - this.radius);
+this.pos.y = clamp(this.pos.y + this.vel.y*dt, this.radius, MAP_H - this.radius);
+
+// small friction
+this.vel = this.vel.mul(0.98);
+}
+
+playerInput(dt){
+let mv = new Vec(0,0);
+if (keys['w']) mv.y -= 1;
+if (keys['s']) mv.y += 1;
+if (keys['a']) mv.x -= 1;
+if (keys['d']) mv.x += 1;
+if (mv.x!==0 || mv.y!==0){
+mv = mv.norm().mul(this.speed);
+this.vel = mv;
+}
+// aim angle handled in main loop by camera-to-mouse conversion
+}
+
+botBehavior(dt){
+// Simple AI: wander, sometimes chase nearest player if close
+if (!this.target || !this.target.alive || Math.random()<0.005) {
+// pick a random player target (prefer humans)
+const alivePlayers = actors.filter(a=>a.alive && a!==this);
+if (alivePlayers.length) this.target = alivePlayers[Math.floor(Math.random()*alivePlayers.length)];
+}
+if (this.target && this.target.alive) {
+const d = dist(this.pos, this.target.pos);
+if (d<350) {
+// move toward target
+const dir = this.target.pos.sub(this.pos).norm();
+this.vel = dir.mul(this.speed*1.0);
+// aim and shoot occasionally
+if (this.fireCooldown<=0 && Math.random()<0.14) shoot(this, this.target.pos);
+} else {
+// wander toward random point
+if (!this.wanderTarget || Math.random()<0.01) this.wanderTarget = new Vec(rand(0,MAP_W), rand(0,MAP_H));
+const dir = this.wanderTarget.sub(this.pos);
+if (dir.len()<10) this.wanderTarget = null;
+else this.vel = dir.norm().mul(this.speed*0.75);
+}
+} else {
+// wander
+if (!this.wanderTarget || Math.random()<0.01) this.wanderTarget = new Vec(rand(0,MAP_W), rand(0,MAP_H));
+const dir = this.wanderTarget.sub(this.pos);
+if (dir.len()<10) this.wanderTarget = null;
+else this.vel = dir.norm().mul(this.speed*0.7);
+if (Math.random()<0.01) shoot(this, new Vec(rand(0,MAP_W), rand(0,MAP_H)));
+}
+}
+
+takeDamage(dmg, source){
+this.health -= dmg;
+if (this.health<=0){
+this.alive = false;
+this.health = 0;
+if (source && source !== this) source.kills++;
+}
+}
+
+draw(ctx, cam){
+if (!this.alive) return;
+const screen = worldToScreen(this.pos, cam);
+ctx.save();
+ctx.translate(screen.x, screen.y);
+// body
+ctx.beginPath();
+ctx.fillStyle = this.isBot ? '#b86' : '#28a';
+ctx.arc(0,0,this.radius,0,Math.PI*2);
+ctx.fill();
+// gun aiming direction
+const ang = this.angle;
+ctx.rotate(ang);
+ctx.fillStyle = '#222';
+ctx.fillRect(10, -4, 14, 8);
+// health bar
+ctx.rotate(-ang);
+ctx.fillStyle = 'rgba(0,0,0,0.6)';
+ctx.fillRect(-18, -this.radius-10, 36,6);
+ctx.fillStyle = this.health>60? '#3f3' : (this.health>30? '#ff8c00' : '#f33');
+ctx.fillRect(-18, -this.radius-10, 36 * (this.health/this.maxHealth),6);
+// name
+ctx.fillStyle = 'rgba(255,255,255,0.9)';
+ctx.font = '12px system-ui';
+ctx.textAlign = 'center';
+ctx.fillText(this.name, 0, -this.radius-16);
+ctx.restore();
+}
+}
+
+// Projectiles
+class Bullet {
+constructor(x,y,vel,owner,dmg,life=1.6){
+this.pos = new Vec(x,y);
+this.vel = vel;
+this.owner = owner;
+this.dmg = dmg;
+this.radius = 3;
+this.life = life;
+this.alive = true;
+}
+update(dt){
+this.pos.x += this.vel.x*dt;
+this.pos.y += this.vel.y*dt;
+this.life -= dt;
+if (this.life<=0) this.alive = false;
+// collisions with bounds
+if (this.pos.x<0||this.pos.y<0||this.pos.x>MAP_W||this.pos.y>MAP_H) this.alive=false;
+}
+draw(ctx,cam){
+const s = worldToScreen(this.pos,cam);
+ctx.beginPath();
+ctx.fillStyle = '#ffeb';
+ctx.arc(s.x,s.y,this.radius,0,Math.PI*2);
+ctx.fill();
+}
+}
+
+// Loot
+class Loot {
+constructor(x,y,kind){
+this.pos = new Vec(x,y);
+this.kind = kind; // 'pistol'/'rifle'/'health'
+this.radius = 10;
+this.alive = true;
+}
+draw(ctx,cam){
+const s = worldToScreen(this.pos,cam);
+ctx.save();
+ctx.translate(s.x,s.y);
+ctx.fillStyle = this.kind==='health'? '#f55' : '#ffd';
+ctx.beginPath();
+ctx.rect(-10,-10,20,20);
+ctx.fill();
+ctx.fillStyle = '#000';
+ctx.font = '11px system-ui';
+ctx.textAlign = 'center';
+ctx.fillText(this.kind==='health'?'+HP':this.kind.toUpperCase(),0,4);
+ctx.restore();
+}
+}
+
+// Camera
+let cam = { x:0, y:0, w: W, h: H };
+
+// actors/bullets/loot lists
+let actors = [];
+let bullets = [];
+let loots = [];
+
+// create player
+const player = new Player(MAP_W/2 + rand(-80,80), MAP_H/2 + rand(-80,80), false);
+actors.push(player);
+
+// spawn bots
+for (let i=0;i<BOT_COUNT;i++){
+actors.push(new Player(rand(50,MAP_W-50), rand(50,MAP_H-50), true));
+}
+
+// spawn loot
+function spawnLoot(n){
+for (let i=0;i<n;i++){
+const kind = Math.random()<0.12 ? 'health' : (Math.random()<0.3 ? 'rifle' : 'pistol');
+loots.push(new Loot(rand(40,MAP_W-40), rand(40,MAP_H-40), kind));
+}
+}
+spawnLoot(LOOT_COUNT);
+
+// Safe circle (shrinking)
+let circle = { x: MAP_W/2, y: MAP_H/2, radius: Math.min(MAP_W,MAP_H)/2 - 40 };
+let circlePhase = 0;
+let circleNextRadius = circle.radius;
+let circleShrinkStartTime = 0;
+let circleShrinkDuration = 0;
+let circleTimerTotal = 0;
+
+// configure phases (time in seconds)
+const CIRCLE_PHASES = [
+{ delay: 18, shrinkToFactor: 0.65, duration: 10 },
+{ delay: 15, shrinkToFactor: 0.45, duration: 9 },
+{ delay: 12, shrinkToFactor: 0.25, duration: 8 },
+{ delay: 10, shrinkToFactor: 0.12, duration: 7 }
+];
+let gameTimer = 0;
+let aliveCount = () => actors.filter(a=>a.alive).length;
+
+// init first shrink start in a sec
+circlePhase = 0;
+circleTimerTotal = 0;
+scheduleNextShrink();
+
+function scheduleNextShrink(){
+if (circlePhase >= CIRCLE_PHASES.length) {
+// final tiny circle — no more shrinking
+circleNextRadius = circle.radius;
+circleShrinkDuration = 0;
+circleShrinkStartTime = gameTimer + 99999;
+return;
+}
+const p = CIRCLE_PHASES[circlePhase];
+circleShrinkStartTime = gameTimer + p.delay;
+circleShrinkDuration = p.duration;
+circleNextRadius = Math.max(60, circle.radius * p.shrinkToFactor);
+}
+
+// utilities: world<->screen
+function worldToScreen(pos, cam){
+return { x: Math.round(pos.x - cam.x + cam.w/2), y: Math.round(pos.y - cam.y + cam.h/2) };
+}
+function screenToWorld(sx, sy, cam){
+return new Vec(cam.x + sx - cam.w/2, cam.y + sy - cam.h/2);
+}
+
+// shooting function
+function shoot(shooter, targetWorldPos){
+if (!shooter.alive) return;
+const w = shooter.weapon;
+if (shooter.reloadTimer>0) return;
+if (w.ammo <= 0) { return; } // no auto reload for simplicity
+if (shooter.fireCooldown > 0) return;
+
+// consume ammo & set cooldown
+w.ammo--;
+shooter.fireCooldown = 1 / w.rof;
+
+// calculate direction with spread
+const dir = targetWorldPos.sub(shooter.pos).norm();
+// small spread
+const angle = Math.atan2(dir.y, dir.x) + (rand(-1,1) * w.spread);
+const vel = new Vec(Math.cos(angle)*w.speed, Math.sin(angle)*w.speed);
+bullets.push(new Bullet(shooter.pos.x + Math.cos(angle)*14, shooter.pos.y + Math.sin(angle)*14, vel, shooter, w.dmg));
+}
+
+// Mark dead -> drop loot
+function handleDeath(victim){
+// spawn a few loot
+if (!victim) return;
+for (let i=0;i<3;i++){
+const kind = Math.random()<0.25 ? 'health' : (Math.random()<0.3 ? 'rifle' : 'pistol');
+loots.push(new Loot(clamp(victim.pos.x + rand(-20,20), 20, MAP_W-20), clamp(victim.pos.y + rand(-20,20), 20, MAP_H-20), kind));
+}
+}
+
+// Input events
+window.addEventListener('keydown', e => {
+keys[e.key.toLowerCase()] = true;
+if (e.key === '1') player.currentWeapon = 'pistol';
+if (e.key === '2') player.currentWeapon = 'rifle';
+if (e.key === 'r') {
+// manual reload
+const w = player.weapon;
+if (w.spare > 0 && w.ammo < w.mag && player.reloadTimer <= 0) {
+player.reloadTimer = w.reload;
+// transfer at end handled in update
+}
+}
+});
+window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+canvas.addEventListener('mousemove', e => {
+const rect = canvas.getBoundingClientRect();
+mouse.x = e.clientX - rect.left;
+mouse.y = e.clientY - rect.top;
+});
+canvas.addEventListener('mousedown', e => { mouse.down = true; });
+canvas.addEventListener('mouseup', e => { mouse.down = false; });
+
+canvas.addEventListener('click', (e) => {
+// prevent selecting
+e.preventDefault();
+});
+
+// Game update loop
+function update(dt){
+gameTimer += dt;
+
+// handle circle shrink scheduling
+if (gameTimer >= circleShrinkStartTime && circleShrinkDuration>0){
+// begin shrinking from current radius to circleNextRadius over circleShrinkDuration seconds
+const startR = circle.radius;
+const startTime = circleShrinkStartTime;
+const dur = circleShrinkDuration;
+// inline shrink interpolation
+const t = clamp((gameTimer - startTime)/dur, 0, 1);
+circle.radius = startR + (circleNextRadius - startR) * t;
+if (t >= 1) {
+// pick a new center near current center to make it interesting
+circle.x += rand(-200,200);
+circle.y += rand(-200,200);
+circle.x = clamp(circle.x, 100, MAP_W-100);
+circle.y = clamp(circle.y, 100, MAP_H-100);
+// next phase
+circlePhase++;
+scheduleNextShrink();
+}
+}
+
+// player aiming: update angle to mouse
+// compute mouse world pos
+const mouseWorld = screenToWorld(mouse.x, mouse.y, cam);
+player.angle = Math.atan2(mouseWorld.y - player.pos.y, mouseWorld.x - player.pos.x);
+
+// shooting input (player)
+if (mouse.down && player.alive) {
+// fire automatic for rifle, semi for pistol? we'll allow continuous for both but rof governs it
+shoot(player, mouseWorld);
+}
+
+// update actors
+actors.forEach(a => a.update(dt));
+
+// update bullets
+for (let i=bullets.length-1;i>=0;i--){
+const b = bullets[i];
+b.update(dt);
+if (!b.alive) { bullets.splice(i,1); continue; }
+// check collision with actors except owner
+for (let j=0;j<actors.length;j++){
+const t = actors[j];
+if (!t.alive || t === b.owner) continue;
+const d = dist(b.pos, t.pos);
+if (d < t.radius + b.radius) {
+// hit
+t.takeDamage(b.dmg, b.owner);
+b.alive = false;
+bullets.splice(i,1);
+if (!t.alive) handleDeath(t);
+break;
+}
+}
+}
+
+// pickups
+for (let i=loots.length-1;i>=0;i--){
+const l = loots[i];
+// if player near
+actors.forEach(a=>{
+if (!a.alive) return;
+const d = dist(a.pos, l.pos);
+if (d < a.radius + l.radius + 6) {
+// pickup
+if (l.kind === 'health') {
+a.health = Math.min(a.maxHealth, a.health + 40);
+} else {
+// weapon pickup: add ammo and give weapon if none
+const w = a.weapons[l.kind];
+if (w) {
+w.spare += WEAPONS[l.kind].mag;
+if (a.currentWeapon === l.kind || a.weapons[l.kind].ammo>0) {
+// nothing else
+} else {
+// give some mag
+w.ammo = Math.min(w.mag, w.ammo + Math.floor(w.mag/2));
+a.currentWeapon = l.kind;
+}
+}
+}
+loots.splice(i,1);
+}
+});
+}
+
+// bots auto-switch weapon occasionally if they find rifle ammo
+actors.forEach(a=>{
+if (!a.isBot || !a.alive) return;
+if (a.weapons.rifle.ammo > 0 && Math.random()<0.002) a.currentWeapon = 'rifle';
+if (a.weapons.pistol.ammo > 0 && Math.random()<0.002) a.currentWeapon = 'pistol';
+});
+
+// damage outside circle
+actors.forEach(a=>{
+if (!a.alive) return;
+const d = Math.hypot(a.pos.x - circle.x, a.pos.y - circle.y);
+if (d > circle.radius) {
+// apply damage over time
+a.takeDamage(10 * dt, null);
+}
+});
+
+// update camera to follow player
+cam.x = clamp(player.pos.x, cam.w/2, MAP_W - cam.w/2);
+cam.y = clamp(player.pos.y, cam.h/2, MAP_H - cam.h/2);
+
+// win/lose check
+const alivePlayers = actors.filter(a=>a.alive);
+if (alivePlayers.length <= 1) {
+// game over - show winner
+if (!gameOver) {
+gameOver = true;
+const winner = alivePlayers[0];
+centerMsg.innerHTML = winner ? (`🏆 Winner: ${winner.name} (${winner.kills} kills)`) : 'No winners';
+// stop clicking
+}
+}
+}
+
+// Drawing
+function draw(){
+// clear
+ctx.fillStyle = '#4bbf6b';
+ctx.fillRect(0,0,W,H);
+
+// simple tiled background grid relative to world
+const tile = 200;
+const startX = Math.floor((cam.x - cam.w/2)/tile)*tile;
+const startY = Math.floor((cam.y - cam.h/2)/tile)*tile;
+ctx.save();
+ctx.translate(- (cam.x - cam.w/2), - (cam.y - cam.h/2));
+// draw ground tiles
+for (let x = startX; x < startX + cam.w + tile; x += tile) {
+for (let y = startY; y < startY + cam.h + tile; y += tile) {
+ctx.fillStyle = ((Math.floor(x/tile)+Math.floor(y/tile))%2===0) ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.02)';
+ctx.fillRect(x, y, tile-1, tile-1);
+}
+}
+
+// draw loots
+loots.forEach(l => l.draw(ctx, cam));
+
+// draw safe circle
+ctx.beginPath();
+ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+ctx.lineWidth = 2;
+ctx.globalAlpha = 0.18;
+ctx.arc(circle.x, circle.y, circle.radius, 0, Math.PI*2);
+ctx.stroke();
+ctx.globalAlpha = 1;
+
+// draw actors
+actors.forEach(a => a.draw(ctx, cam));
+
+// draw bullets
+bullets.forEach(b => b.draw(ctx, cam));
+
+// HUD overlay: crosshair
+const mouseWorld = screenToWorld(mouse.x, mouse.y, cam);
+const ms = worldToScreen(mouseWorld, cam);
+ctx.beginPath();
+ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+ctx.moveTo(ms.x-10, ms.y); ctx.lineTo(ms.x+10,ms.y);
+ctx.moveTo(ms.x, ms.y-10); ctx.lineTo(ms.x, ms.y+10);
+ctx.stroke();
+
+ctx.restore();
+
+// minimap
+drawMinimap();
+}
+
+// minimap
+function drawMinimap(){
+// compose simple text into minimapEl
+minimapEl.innerHTML = `<div style="width:120px;height:100px;position:relative;">
+<canvas id="miniCanvas" width=120 height=100 style="display:block;border-radius:4px;"></canvas>
+</div>`;
+const miniCanvas = document.getElementById('miniCanvas');
+const mctx = miniCanvas.getContext('2d');
+const mw = miniCanvas.width, mh = miniCanvas.height;
+mctx.fillStyle = 'rgba(0,0,0,0.25)';
+mctx.fillRect(0,0,mw,mh);
+// draw actors
+actors.forEach(a=>{
+if (!a.alive) return;
+const x = (a.pos.x / MAP_W) * mw;
+const y = (a.pos.y / MAP_H) * mh;
+mctx.fillStyle = a.isBot ? '#ffb' : '#8cf';
+mctx.fillRect(x-2,y-2,4,4);
+});
+// draw circle
+mctx.beginPath();
+mctx.strokeStyle = 'rgba(255,255,255,0.6)';
+const cr = (circle.radius / Math.max(MAP_W,MAP_H)) * mh; // scale approx
+mctx.arc((circle.x/MAP_W)*mw, (circle.y/MAP_H)*mh, cr, 0, Math.PI*2);
+mctx.stroke();
+
+// update HUD text
+const w = player.weapon;
+hud.innerHTML = `
+<div><strong>Health:</strong> ${Math.round(player.health)} / ${player.maxHealth}</div>
+<div><strong>Weapon:</strong> ${player.currentWeapon.toUpperCase()} — ${w.ammo} / ${w.spare}</div>
+<div><strong>Players Alive:</strong> ${aliveCount()}</div>
+<div><strong>Time:</strong> ${Math.floor(gameTimer)}s</div>
+<div class="small" style="opacity:0.8">Kills: ${player.kills}</div>
+`;
+}
+
+// main loop
+let gameOver = false;
+function loop(now){
+const dt = Math.min(0.05, (now - lastTime)/1000);
+lastTime = now;
+if (!gameOver) update(dt);
+draw();
+requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// simple auto-spawn loot every 20s
+setInterval(()=>spawnLoot(5), 20000);
+
+// Click-to-shoot for bots and reactivity
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+</script>
+</body>
+</html>
